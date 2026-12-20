@@ -263,6 +263,21 @@
           </div>
         </div>
 
+        <!-- Park City Snow Card -->
+        <div class="p-2.5 rounded-xl border border-white/5 bg-zinc-950/50 hover:border-white/10 transition flex items-center justify-between gap-2 sm:col-span-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-base">🏔️</span>
+            <div class="truncate">
+              <div class="text-xs font-medium text-white truncate">Park City Snow & Lifts</div>
+              <div class="text-[10px] text-zinc-500 truncate">New Snow + Open Lifts & Trails</div>
+            </div>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button id="btnPrevParkCity" class="px-2 py-1 rounded-md border border-white/10 bg-white/5 hover:bg-white/10 text-[11px] text-zinc-300">Preview</button>
+            <button id="btnSendParkCity" class="px-2 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-black text-[11px] font-semibold shadow">Send</button>
+          </div>
+        </div>
+
         <!-- Manhattan Cruise Port Card -->
         <div class="p-2.5 rounded-xl border border-white/5 bg-zinc-950/50 hover:border-white/10 transition flex items-center justify-between gap-2 sm:col-span-2">
           <div class="flex items-center gap-2 min-w-0">
@@ -543,6 +558,7 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
       markets: { icon: "📈", name: "Market Close" },
       sports: { icon: "🏈", name: "Sports Game Day" },
       breck: { icon: "⛷️", name: "Breck Snow & Lifts" },
+      park_city: { icon: "🏔️", name: "Park City Snow & Lifts" },
       mct: { icon: "🚢", name: "Manhattan Cruise Port" },
       air_quality: { icon: "🍃", name: "Air Quality & UV" }
     };
@@ -882,15 +898,39 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
       renderGrid(currentLines);
       document.getElementById("displayMode").textContent = "MARKET CLOSE";
     }
-    async function loadBreck(sendAfter = false) {
-      setStatus("Fetching live Breckenridge conditions...");
+    const SKI_RESORTS = {
+      breck: {
+        name: "Breckenridge",
+        label: "BRECK",
+        mode: "BRECK SKI FEED",
+        lat: 39.48,
+        lon: -106.07,
+        liftie: "breck",
+        defaultLifts: 35,
+        defaultTrails: 188
+      },
+      park_city: {
+        name: "Park City",
+        label: "PCITY",
+        mode: "PARK CITY SKI FEED",
+        lat: 40.6514,
+        lon: -111.5080,
+        liftie: "parkcity",
+        defaultLifts: 41,
+        defaultTrails: 349
+      }
+    };
+
+    async function loadSkiResort(resortKey, sendAfter = false) {
+      const cfg = SKI_RESORTS[resortKey] || SKI_RESORTS.breck;
+      setStatus(`Fetching live ${cfg.name} conditions...`);
       let newSnow = 0;
-      let openLifts = 0, totalLifts = 35;
-      let openTrails = 0, totalTrails = 187;
+      let openLifts = 0, totalLifts = cfg.defaultLifts;
+      let openTrails = 0, totalTrails = cfg.defaultTrails;
 
       // 1. Live Snowfall from Open-Meteo (CORS-friendly public API)
       try {
-        const snowUrl = "https://api.open-meteo.com/v1/forecast?latitude=39.48&longitude=-106.07&daily=snowfall_sum&timezone=America%2FDenver&precipitation_unit=inch";
+        const snowUrl = `https://api.open-meteo.com/v1/forecast?latitude=${cfg.lat}&longitude=${cfg.lon}&daily=snowfall_sum&timezone=America%2FDenver&precipitation_unit=inch`;
         const res = await fetch(snowUrl);
         if (res.ok) {
           const data = await res.json();
@@ -900,12 +940,12 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
           }
         }
       } catch (err) {
-        console.warn("Open-Meteo fetch failed:", err);
+        console.warn(`${cfg.name} Open-Meteo fetch failed:`, err);
       }
 
       // 2. Live Lift Status from Liftie (CORS-friendly public API)
       try {
-        const liftieRes = await fetch("https://liftie.info/api/resort/breck");
+        const liftieRes = await fetch(`https://liftie.info/api/resort/${cfg.liftie}`);
         if (liftieRes.ok) {
           const data = await liftieRes.json();
           const stats = data?.stats || {};
@@ -917,24 +957,27 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
           }
         }
       } catch (err) {
-        console.warn("Liftie fetch failed:", err);
+        console.warn(`${cfg.name} Liftie fetch failed:`, err);
       }
 
       // Format strictly to 15 physical flaps
       const snowStr = newSnow > 0 ? `+${newSnow}\" SNOW` : `${newSnow}\" SNOW`;
-      const row1 = `BRECK ${snowStr.padStart(9)}`.padEnd(15).slice(0, 15);
+      const row1 = `${cfg.label} ${snowStr.padStart(9)}`.padEnd(15).slice(0, 15);
       const row2 = `LIFTS: ${String(openLifts).padStart(2)}/${String(totalLifts).padEnd(2)} OP`.padEnd(15).slice(0, 15);
       const row3 = `TRAILS: ${String(openTrails).padStart(3)}/${String(totalTrails).padEnd(3)}`.padEnd(15).slice(0, 15);
 
       currentLines = [row1, row2, row3];
       renderGrid(currentLines);
-      document.getElementById("displayMode").textContent = "BRECK SKI FEED";
-      setStatus(`Loaded live Breck: ${newSnow}\" snow, ${openLifts}/${totalLifts} lifts open.`);
+      document.getElementById("displayMode").textContent = cfg.mode;
+      setStatus(`Loaded live ${cfg.name}: ${newSnow}\" snow, ${openLifts}/${totalLifts} lifts open (trails update via GitHub Actions).`);
 
       if (sendAfter) {
         sendToBoard(currentLines);
       }
     }
+
+    function loadBreck(sendAfter = false) { return loadSkiResort("breck", sendAfter); }
+    function loadParkCity(sendAfter = false) { return loadSkiResort("park_city", sendAfter); }
 
     async function loadSports(sendAfter = false) {
       const t = (document.getElementById("sportsTeam").value || "BUF").toUpperCase();
@@ -1083,6 +1126,8 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
     document.getElementById("btnPrevMarkets").addEventListener("click", () => { loadMarkets(); setStatus("Loaded market close preview."); });
     document.getElementById("btnPrevBreck").addEventListener("click", () => { loadBreck(false); });
     document.getElementById("btnSendBreck").addEventListener("click", () => { loadBreck(true); });
+    document.getElementById("btnPrevParkCity").addEventListener("click", () => { loadParkCity(false); });
+    document.getElementById("btnSendParkCity").addEventListener("click", () => { loadParkCity(true); });
 
     function loadMCT(sendAfter = false) {
       currentLines = ["PORT OF NY: MCT", "NO SHIPS DOCKED", "  PIERS 88-92  "];
@@ -1288,6 +1333,7 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
               <option value="markets" ${s.module === 'markets' ? 'selected' : ''}>📈 Markets</option>
               <option value="sports" ${s.module === 'sports' ? 'selected' : ''}>🏈 Sports</option>
               <option value="breck" ${s.module === 'breck' ? 'selected' : ''}>⛷️ Breck Snow</option>
+              <option value="park_city" ${s.module === 'park_city' ? 'selected' : ''}>🏔️ Park City Snow</option>
               <option value="mct" ${s.module === 'mct' ? 'selected' : ''}>🚢 Cruise Port</option>
               <option value="air_quality" ${s.module === 'air_quality' ? 'selected' : ''}>🍃 Air Quality & UV</option>
             </select>
