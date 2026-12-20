@@ -483,15 +483,46 @@ def _parse_onthesnow_breck(html_text: str) -> tuple[tuple[int, int] | None, tupl
 
     return lifts, runs, snow_24h
 
-def get_breck() -> list[str] | None:
+SKI_RESORTS = {
+    "breck": {
+        "label": "BRECK",
+        "lat": 39.48,
+        "lon": -106.07,
+        "timezone": "America/Denver",
+        "site_id": "2",
+        "referer": "https://www.breckenridge.com/",
+        "terrain_url": "https://www.breckenridge.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        "onthesnow_url": "https://www.onthesnow.com/colorado/breckenridge/skireport",
+        "liftie_slug": "breck",
+        "default_total_lifts": 35,
+        "default_total_trails": 188,
+    },
+    "park_city": {
+        "label": "PCITY",
+        "lat": 40.6514,
+        "lon": -111.5080,
+        "timezone": "America/Denver",
+        "site_id": None,
+        "referer": "https://www.parkcitymountain.com/",
+        "terrain_url": "https://www.parkcitymountain.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        "onthesnow_url": "https://www.onthesnow.com/utah/park-city-mountain-resort/skireport",
+        "liftie_slug": "parkcity",
+        "default_total_lifts": 41,
+        "default_total_trails": 349,
+    },
+}
+
+def get_ski_resort(resort_key: str) -> list[str] | None:
     """
-    Fetches Breckenridge ski status (OnTheSnow / Vail Resorts Terrain API / Liftie + Open-Meteo snow).
+    Fetches Vail Resorts ski status (Open-Meteo snowfall + Vail Resorts Terrain API / OnTheSnow / embedded FR.TerrainStatusFeed / Liftie).
     Returns None if all live lift & trail sources fail so scheduled runs preserve the current board.
     Layout:
       BRECK  +8" SNOW
       LIFTS: 24/35 OP
       TRAILS:  44/188
     """
+    cfg = SKI_RESORTS.get(resort_key, SKI_RESORTS["breck"])
+    label = cfg["label"]
     new_snow = 0
     got_snow = False
     browser_headers = {
@@ -501,7 +532,11 @@ def get_breck() -> list[str] | None:
 
     # 1. Live 24h Snowfall from Open-Meteo
     try:
-        snow_url = "https://api.open-meteo.com/v1/forecast?latitude=39.48&longitude=-106.07&daily=snowfall_sum&timezone=America%2FDenver&precipitation_unit=inch"
+        tz_enc = cfg["timezone"].replace("/", "%2F")
+        snow_url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={cfg['lat']}&longitude={cfg['lon']}"
+            f"&daily=snowfall_sum&timezone={tz_enc}&precipitation_unit=inch"
+        )
         snow_resp = requests.get(snow_url, headers=browser_headers, timeout=8)
         if snow_resp.status_code == 200:
             daily_sums = snow_resp.json().get("daily", {}).get("snowfall_sum", [])
@@ -509,46 +544,51 @@ def get_breck() -> list[str] | None:
                 new_snow = max(0, round(float(daily_sums[0])))
                 got_snow = True
     except Exception as e:
-        print(f"Breck snow API error: {e}")
+        print(f"{label} snow API error: {e}")
 
-    open_lifts, total_lifts = 0, 35
-    open_trails, total_trails = 0, 188
+    open_lifts, total_lifts = 0, cfg["default_total_lifts"]
+    open_trails, total_trails = 0, cfg["default_total_trails"]
     got_lifts = False
     got_trails = False
 
-    # 2. Primary: Vail Resorts Terrain API
-    try:
-        terrain_url = "https://cache.snow.com/api/TerrainApi/GetTerrainStatus"
-        vail_headers = {
-            **browser_headers,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": "https://www.breckenridge.com/",
-            "Origin": "https://www.breckenridge.com",
-        }
-        vail_resp = requests.post(terrain_url, data="SiteId=2", headers=vail_headers, timeout=8)
-        if vail_resp.status_code == 200:
-            res = vail_resp.json()
-            lifts = res.get("Lifts", [])
-            if lifts:
-                total_lifts = len(lifts)
-                open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
-                got_lifts = True
+    # 2. Primary: Vail Resorts Terrain API (when SiteId is configured)
+    if cfg.get("site_id"):
+        try:
+            terrain_api_url = "https://cache.snow.com/api/TerrainApi/GetTerrainStatus"
+            vail_headers = {
+                **browser_headers,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": cfg["referer"],
+                "Origin": cfg["referer"].rstrip("/"),
+            }
+            vail_resp = requests.post(
+                terrain_api_url,
+                data=f"SiteId={cfg['site_id']}",
+                headers=vail_headers,
+                timeout=8,
+            )
+            if vail_resp.status_code == 200:
+                res = vail_resp.json()
+                lifts = res.get("Lifts", [])
+                if lifts:
+                    total_lifts = len(lifts)
+                    open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
+                    got_lifts = True
 
-            trails = res.get("Trails", [])
-            if trails:
-                total_trails = len(trails)
-                open_trails = sum(1 for t in trails if str(t.get("Status", "")).lower() == "open")
-                got_trails = True
-        else:
-            print(f"Vail Resorts API HTTP {vail_resp.status_code}")
-    except Exception as e:
-        print(f"Vail Resorts API error: {e}")
+                trails = res.get("Trails", [])
+                if trails:
+                    total_trails = len(trails)
+                    open_trails = sum(1 for t in trails if str(t.get("Status", "")).lower() == "open")
+                    got_trails = True
+            else:
+                print(f"{label} Vail Resorts API HTTP {vail_resp.status_code}")
+        except Exception as e:
+            print(f"{label} Vail Resorts API error: {e}")
 
     # 3. Secondary: OnTheSnow (supports current & legacy phrasing for Lifts, Runs, and 24h Snow)
     if not got_trails or not got_lifts or not got_snow:
         try:
-            ots_url = "https://www.onthesnow.com/colorado/breckenridge/skireport"
-            ots_res = requests.get(ots_url, headers=browser_headers, timeout=10)
+            ots_res = requests.get(cfg["onthesnow_url"], headers=browser_headers, timeout=10)
             if ots_res.status_code == 200:
                 ots_lifts, ots_runs, ots_snow = _parse_onthesnow_breck(ots_res.text)
                 if ots_lifts and not got_lifts:
@@ -560,17 +600,16 @@ def get_breck() -> list[str] | None:
                 if ots_snow is not None and not got_snow:
                     new_snow = ots_snow
                     got_snow = True
-                print(f"OnTheSnow Breck parsed: lifts={ots_lifts}, runs={ots_runs}, snow_24h={ots_snow}")
+                print(f"OnTheSnow {label} parsed: lifts={ots_lifts}, runs={ots_runs}, snow_24h={ots_snow}")
             else:
-                print(f"OnTheSnow HTTP {ots_res.status_code}")
+                print(f"OnTheSnow {label} HTTP {ots_res.status_code}")
         except Exception as e_ots:
-            print(f"OnTheSnow fallback error: {e_ots}")
+            print(f"OnTheSnow {label} fallback error: {e_ots}")
 
-    # 4. Tertiary: Breckenridge.com embedded FR.TerrainStatusFeed JSON
+    # 4. Tertiary: Resort site embedded FR.TerrainStatusFeed JSON
     if not got_trails or not got_lifts:
         try:
-            br_url = "https://www.breckenridge.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx"
-            br_res = requests.get(br_url, headers=browser_headers, timeout=10)
+            br_res = requests.get(cfg["terrain_url"], headers=browser_headers, timeout=10)
             if br_res.status_code == 200:
                 m_feed = re.search(r"FR\.TerrainStatusFeed\s*=\s*(\{.*?\});", br_res.text, re.DOTALL)
                 if m_feed:
@@ -587,14 +626,18 @@ def get_breck() -> list[str] | None:
                             total_trails = len(all_trails)
                             open_trails = sum(1 for t in all_trails if t.get("IsOpen") is True or str(t.get("Status", "")).lower() == "open")
                             got_trails = True
-                    print(f"Breckenridge.com feed parsed: lifts={open_lifts}/{total_lifts}, trails={open_trails}/{total_trails}")
+                    print(f"{label} terrain feed parsed: lifts={open_lifts}/{total_lifts}, trails={open_trails}/{total_trails}")
         except Exception as e_br:
-            print(f"Breckenridge.com feed fallback error: {e_br}")
+            print(f"{label} terrain feed fallback error: {e_br}")
 
     # 5. Last-resort lifts backup: Liftie
     if not got_lifts:
         try:
-            liftie_resp = requests.get("https://liftie.info/api/resort/breck", headers={"User-Agent": "VestaboardStudio/1.0"}, timeout=8)
+            liftie_resp = requests.get(
+                f"https://liftie.info/api/resort/{cfg['liftie_slug']}",
+                headers={"User-Agent": "VestaboardStudio/1.0"},
+                timeout=8,
+            )
             if liftie_resp.status_code == 200:
                 stats = liftie_resp.json().get("stats", {})
                 ol = stats.get("open", 0)
@@ -606,20 +649,26 @@ def get_breck() -> list[str] | None:
                     total_lifts = lift_sum
                     got_lifts = True
         except Exception as e2:
-            print(f"Liftie backup error: {e2}")
+            print(f"{label} Liftie backup error: {e2}")
 
     # If no live lift/trail source succeeded at all, return None instead of flashing bogus 0s
     if not got_lifts and not got_trails:
-        print("All Breckenridge terrain sources failed.")
+        print(f"All {label} terrain sources failed.")
         return None
 
     # 6. Format lines strictly 15 chars each
     snow_str = f'+{new_snow}" SNOW' if new_snow > 0 else f'{new_snow}" SNOW'
-    row1 = f"BRECK {snow_str:>9}".ljust(15)[:15]
+    row1 = f"{label} {snow_str:>9}".ljust(15)[:15]
     row2 = f"LIFTS: {open_lifts:>2}/{total_lifts:<2} OP".ljust(15)[:15]
     row3 = f"TRAILS: {open_trails:>3}/{total_trails:<3}".ljust(15)[:15]
 
     return [row1, row2, row3]
+
+def get_breck() -> list[str] | None:
+    return get_ski_resort("breck")
+
+def get_park_city() -> list[str] | None:
+    return get_ski_resort("park_city")
 
 def _format_dep_time(dep_raw: str) -> str:
     """Formats CruiseMapper departure string (e.g. '16:00' or '02 Nov, 16:00') for 15-char row 3."""
@@ -868,7 +917,7 @@ def send_to_vestaboard(lines: list[str], dry_run: bool = False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--routine", action="store_true")
-    parser.add_argument("--module", type=str, choices=["weather", "subway_status", "subway_countdown", "markets", "sports", "breck", "mct", "air_quality"])
+    parser.add_argument("--module", type=str, choices=["weather", "subway_status", "subway_countdown", "markets", "sports", "breck", "park_city", "mct", "air_quality"])
     parser.add_argument("--team", type=str, default="", choices=["", "BUF", "NYJ", "NYG"])
     parser.add_argument("--config", type=str, default="config.json")
     parser.add_argument("--test", action="store_true")
@@ -917,6 +966,14 @@ def main():
                 lines = ["BRECK   -- SNOW", "LIFTS: --/35 OP", "TRAILS: ---/188"]
             else:
                 print("All Breckenridge sources failed. Skipping Vestaboard update to preserve current display.")
+                sys.exit(0)
+    elif module_to_run == "park_city":
+        lines = get_park_city()
+        if lines is None:
+            if args.test:
+                lines = ["PCITY   -- SNOW", "LIFTS: --/41 OP", "TRAILS: ---/349"]
+            else:
+                print("All Park City sources failed. Skipping Vestaboard update to preserve current display.")
                 sys.exit(0)
     elif module_to_run == "mct":
         lines = get_mct()
