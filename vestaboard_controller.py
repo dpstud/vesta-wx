@@ -512,14 +512,20 @@ SKI_RESORTS = {
     },
 }
 
+def _is_terrain_open(item: dict) -> bool:
+    """Checks open status across Vail Resorts JSON variants (Status string/int or IsOpen bool)."""
+    if item.get("IsOpen") is True:
+        return True
+    status = item.get("Status")
+    if status == 1:
+        return True
+    return str(status or "").strip().lower() in ("open", "true", "1")
+
 def get_ski_resort(resort_key: str) -> list[str] | None:
     """
-    Fetches Vail Resorts ski status (Open-Meteo snowfall + Vail Resorts Terrain API / OnTheSnow / embedded FR.TerrainStatusFeed / Liftie).
+    Fetches Vail Resorts ski status (Open-Meteo snowfall + OnTheSnow / Vail Resorts Terrain API / embedded FR.TerrainStatusFeed / Liftie).
+    If a source returns 0 open lifts/trails, continues checking fallbacks so a stale/mismatched payload never masks live counts.
     Returns None if all live lift & trail sources fail so scheduled runs preserve the current board.
-    Layout:
-      BRECK  +8" SNOW
-      LIFTS: 24/35 OP
-      TRAILS:  44/188
     """
     cfg = SKI_RESORTS.get(resort_key, SKI_RESORTS["breck"])
     label = cfg["label"]
@@ -527,6 +533,7 @@ def get_ski_resort(resort_key: str) -> list[str] | None:
     got_snow = False
     browser_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
 
@@ -543,6 +550,9 @@ def get_ski_resort(resort_key: str) -> list[str] | None:
             if daily_sums and daily_sums[0] is not None:
                 new_snow = max(0, round(float(daily_sums[0])))
                 got_snow = True
+                print(f"{label} Open-Meteo snow_24h={new_snow}")
+        else:
+            print(f"{label} Open-Meteo HTTP {snow_resp.status_code}")
     except Exception as e:
         print(f"{label} snow API error: {e}")
 
@@ -550,9 +560,33 @@ def get_ski_resort(resort_key: str) -> list[str] | None:
     open_trails, total_trails = 0, cfg["default_total_trails"]
     got_lifts = False
     got_trails = False
+    any_source_responded = False
 
-    # 2. Primary: Vail Resorts Terrain API (when SiteId is configured)
-    if cfg.get("site_id"):
+    # 2. Primary: OnTheSnow (reliable server-rendered counts for both Lifts Open and Runs Open)
+    try:
+        ots_res = requests.get(cfg["onthesnow_url"], headers=browser_headers, timeout=10)
+        print(f"{label} OnTheSnow HTTP {ots_res.status_code} ({len(ots_res.text)} bytes)")
+        if ots_res.status_code == 200:
+            ots_lifts, ots_runs, ots_snow = _parse_onthesnow_breck(ots_res.text)
+            print(f"{label} OnTheSnow parsed: lifts={ots_lifts}, runs={ots_runs}, snow_24h={ots_snow}")
+            if ots_lifts:
+                any_source_responded = True
+                open_lifts, total_lifts = ots_lifts
+                if open_lifts > 0:
+                    got_lifts = True
+            if ots_runs:
+                any_source_responded = True
+                open_trails, total_trails = ots_runs
+                if open_trails > 0:
+                    got_trails = True
+            if ots_snow is not None and not got_snow:
+                new_snow = ots_snow
+                got_snow = True
+    except Exception as e_ots:
+        print(f"{label} OnTheSnow error: {e_ots}")
+
+    # 3. Secondary: Vail Resorts Terrain API (when SiteId is configured)
+    if (not got_trails or not got_lifts) and cfg.get("site_id"):
         try:
             terrain_api_url = "https://cache.snow.com/api/TerrainApi/GetTerrainStatus"
             vail_headers = {
@@ -567,66 +601,61 @@ def get_ski_resort(resort_key: str) -> list[str] | None:
                 headers=vail_headers,
                 timeout=8,
             )
+            print(f"{label} Vail API HTTP {vail_resp.status_code}")
             if vail_resp.status_code == 200:
                 res = vail_resp.json()
                 lifts = res.get("Lifts", [])
                 if lifts:
-                    total_lifts = len(lifts)
-                    open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
-                    got_lifts = True
+                    any_source_responded = True
+                    ol = sum(1 for l in lifts if _is_terrain_open(l))
+                    print(f"{label} Vail API lifts: {ol}/{len(lifts)}")
+                    if ol > 0 or not got_lifts:
+                        open_lifts, total_lifts = ol, len(lifts)
+                        if ol > 0:
+                            got_lifts = True
 
                 trails = res.get("Trails", [])
                 if trails:
-                    total_trails = len(trails)
-                    open_trails = sum(1 for t in trails if str(t.get("Status", "")).lower() == "open")
-                    got_trails = True
-            else:
-                print(f"{label} Vail Resorts API HTTP {vail_resp.status_code}")
+                    any_source_responded = True
+                    ot = sum(1 for t in trails if _is_terrain_open(t))
+                    print(f"{label} Vail API trails: {ot}/{len(trails)}")
+                    if ot > 0 or not got_trails:
+                        open_trails, total_trails = ot, len(trails)
+                        if ot > 0:
+                            got_trails = True
         except Exception as e:
             print(f"{label} Vail Resorts API error: {e}")
-
-    # 3. Secondary: OnTheSnow (supports current & legacy phrasing for Lifts, Runs, and 24h Snow)
-    if not got_trails or not got_lifts or not got_snow:
-        try:
-            ots_res = requests.get(cfg["onthesnow_url"], headers=browser_headers, timeout=10)
-            if ots_res.status_code == 200:
-                ots_lifts, ots_runs, ots_snow = _parse_onthesnow_breck(ots_res.text)
-                if ots_lifts and not got_lifts:
-                    open_lifts, total_lifts = ots_lifts
-                    got_lifts = True
-                if ots_runs and not got_trails:
-                    open_trails, total_trails = ots_runs
-                    got_trails = True
-                if ots_snow is not None and not got_snow:
-                    new_snow = ots_snow
-                    got_snow = True
-                print(f"OnTheSnow {label} parsed: lifts={ots_lifts}, runs={ots_runs}, snow_24h={ots_snow}")
-            else:
-                print(f"OnTheSnow {label} HTTP {ots_res.status_code}")
-        except Exception as e_ots:
-            print(f"OnTheSnow {label} fallback error: {e_ots}")
 
     # 4. Tertiary: Resort site embedded FR.TerrainStatusFeed JSON
     if not got_trails or not got_lifts:
         try:
             br_res = requests.get(cfg["terrain_url"], headers=browser_headers, timeout=10)
+            print(f"{label} terrain HTML HTTP {br_res.status_code} ({len(br_res.text)} bytes)")
             if br_res.status_code == 200:
                 m_feed = re.search(r"FR\.TerrainStatusFeed\s*=\s*(\{.*?\});", br_res.text, re.DOTALL)
                 if m_feed:
                     feed = json.loads(m_feed.group(1))
                     lifts = feed.get("Lifts", [])
                     if lifts and not got_lifts:
-                        total_lifts = len(lifts)
-                        open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
-                        got_lifts = True
-                    trails = feed.get("GroomingAreas", [])
-                    if trails and not got_trails:
-                        all_trails = [t for area in trails for t in area.get("Trails", [])]
+                        any_source_responded = True
+                        ol = sum(1 for l in lifts if _is_terrain_open(l))
+                        if ol > 0 or open_lifts == 0:
+                            open_lifts, total_lifts = ol, len(lifts)
+                            if ol > 0:
+                                got_lifts = True
+                    areas = feed.get("GroomingAreas", [])
+                    if areas and not got_trails:
+                        all_trails = [t for area in areas for t in area.get("Trails", [])]
                         if all_trails:
-                            total_trails = len(all_trails)
-                            open_trails = sum(1 for t in all_trails if t.get("IsOpen") is True or str(t.get("Status", "")).lower() == "open")
-                            got_trails = True
+                            any_source_responded = True
+                            ot = sum(1 for t in all_trails if _is_terrain_open(t))
+                            if ot > 0 or open_trails == 0:
+                                open_trails, total_trails = ot, len(all_trails)
+                                if ot > 0:
+                                    got_trails = True
                     print(f"{label} terrain feed parsed: lifts={open_lifts}/{total_lifts}, trails={open_trails}/{total_trails}")
+                else:
+                    print(f"{label} terrain HTML: FR.TerrainStatusFeed not found")
         except Exception as e_br:
             print(f"{label} terrain feed fallback error: {e_br}")
 
@@ -638,21 +667,25 @@ def get_ski_resort(resort_key: str) -> list[str] | None:
                 headers={"User-Agent": "VestaboardStudio/1.0"},
                 timeout=8,
             )
+            print(f"{label} Liftie HTTP {liftie_resp.status_code}")
             if liftie_resp.status_code == 200:
                 stats = liftie_resp.json().get("stats", {})
                 ol = stats.get("open", 0)
                 cl = stats.get("closed", 0)
                 hl = stats.get("hold", 0)
                 lift_sum = ol + cl + hl
+                print(f"{label} Liftie stats: {stats}")
                 if lift_sum > 0:
-                    open_lifts = ol
-                    total_lifts = lift_sum
-                    got_lifts = True
+                    any_source_responded = True
+                    if ol > 0 or open_lifts == 0:
+                        open_lifts, total_lifts = ol, lift_sum
+                        if ol > 0:
+                            got_lifts = True
         except Exception as e2:
             print(f"{label} Liftie backup error: {e2}")
 
     # If no live lift/trail source succeeded at all, return None instead of flashing bogus 0s
-    if not got_lifts and not got_trails:
+    if not any_source_responded:
         print(f"All {label} terrain sources failed.")
         return None
 
@@ -873,8 +906,8 @@ def resolve_active_module(config: dict) -> tuple[str, str]:
         print(f"[{current_hm} {tz_name}] Outside active routine hours (Quiet Mode).")
         return None, None
 
-    # Each 10-minute cron execution increments the step index by 1
-    bucket = (now.hour * 60 + now.minute) // 10
+    # Each 30-minute cron-job.org window increments the step index by 1 (avoids skipping slots when 3 overlap)
+    bucket = (now.hour * 60 + now.minute) // 30
     chosen_slot = active_slots[bucket % len(active_slots)]
     module = chosen_slot.get("module")
     
