@@ -925,8 +925,8 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
       const cfg = SKI_RESORTS[resortKey] || SKI_RESORTS.breck;
       setStatus(`Fetching live ${cfg.name} conditions...`);
       let newSnow = 0;
-      let openLifts = 0, totalLifts = cfg.defaultLifts;
-      let openTrails = 0, totalTrails = cfg.defaultTrails;
+      let openLifts = null, totalLifts = cfg.defaultLifts;
+      const totalTrails = cfg.defaultTrails;
 
       // 1. Live Snowfall from Open-Meteo (CORS-friendly public API)
       try {
@@ -949,11 +949,12 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
         if (liftieRes.ok) {
           const data = await liftieRes.json();
           const stats = data?.stats || {};
-          openLifts = stats.open || 0;
+          const ol = stats.open || 0;
           const closedLifts = stats.closed || 0;
           const holdLifts = stats.hold || 0;
-          if (openLifts + closedLifts + holdLifts > 0) {
-            totalLifts = openLifts + closedLifts + holdLifts;
+          if (ol + closedLifts + holdLifts > 0) {
+            openLifts = ol;
+            totalLifts = ol + closedLifts + holdLifts;
           }
         }
       } catch (err) {
@@ -962,14 +963,15 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
 
       // Format strictly to 15 physical flaps
       const snowStr = newSnow > 0 ? `+${newSnow}\" SNOW` : `${newSnow}\" SNOW`;
+      const liftsText = openLifts !== null ? String(openLifts).padStart(2) : "--";
       const row1 = `${cfg.label} ${snowStr.padStart(9)}`.padEnd(15).slice(0, 15);
-      const row2 = `LIFTS: ${String(openLifts).padStart(2)}/${String(totalLifts).padEnd(2)} OP`.padEnd(15).slice(0, 15);
-      const row3 = `TRAILS: ${String(openTrails).padStart(3)}/${String(totalTrails).padEnd(3)}`.padEnd(15).slice(0, 15);
+      const row2 = `LIFTS: ${liftsText}/${String(totalLifts).padEnd(2)} OP`.padEnd(15).slice(0, 15);
+      const row3 = `TRAILS: ---/${String(totalTrails).padEnd(3)}`.padEnd(15).slice(0, 15);
 
       currentLines = [row1, row2, row3];
       renderGrid(currentLines);
       document.getElementById("displayMode").textContent = cfg.mode;
-      setStatus(`Loaded live ${cfg.name}: ${newSnow}\" snow, ${openLifts}/${totalLifts} lifts open (trails update via GitHub Actions).`);
+      setStatus(`Preview ${cfg.name}: ${newSnow}\" snow, ${liftsText}/${totalLifts} lifts (live trail counts run via GitHub Actions).`);
 
       if (sendAfter) {
         sendToBoard(currentLines);
@@ -1124,10 +1126,52 @@ ightarrow$ <span class="font-semibold text-white">Install Vestaboard Studio</spa
 
     document.getElementById("btnPrevSubwayCount").addEventListener("click", () => { loadSubwayCount(false); });
     document.getElementById("btnPrevMarkets").addEventListener("click", () => { loadMarkets(); setStatus("Loaded market close preview."); });
+    async function dispatchGitHubModule(moduleName, displayLabel) {
+      const token = (localStorage.getItem("GH_TOKEN") || "").trim();
+      const owner = (localStorage.getItem("GH_OWNER") || "dpstud").trim();
+      const repo = (localStorage.getItem("GH_REPO") || "vesta-wx").trim();
+
+      if (!token) {
+        setStatus("⚠️ Add your GitHub Token in Settings to trigger live server-side ski updates.");
+        return;
+      }
+
+      setStatus(`🚀 Triggering live ${displayLabel} fetch via GitHub Actions...`);
+      const workflows = ["weather.yml", "routine.yml"];
+      for (const wf of workflows) {
+        try {
+          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/actions/workflows/${wf}/dispatches`, {
+            method: "POST",
+            headers: {
+              "Accept": "application/vnd.github+json",
+              "Authorization": `Bearer ${token}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              ref: "main",
+              inputs: { module: moduleName }
+            })
+          });
+          if (res.status === 204 || res.ok) {
+            document.getElementById("displayMode").textContent = `${displayLabel.toUpperCase()} (LIVE)`;
+            setStatus(`✅ Sent ${displayLabel} job to GitHub Actions (${wf}). Board updates in ~15–20s.`);
+            return;
+          }
+          if (res.status === 404) continue;
+          const errText = await res.text().catch(() => "");
+          setStatus(`❌ GitHub Actions error (${res.status}): ${errText.slice(0, 80) || "Check token actions:write permission."}`);
+          return;
+        } catch (err) {
+          console.warn(`Dispatch error (${wf}):`, err);
+        }
+      }
+      setStatus("❌ Could not reach GitHub Actions workflow (weather.yml / routine.yml).");
+    }
+
     document.getElementById("btnPrevBreck").addEventListener("click", () => { loadBreck(false); });
-    document.getElementById("btnSendBreck").addEventListener("click", () => { loadBreck(true); });
+    document.getElementById("btnSendBreck").addEventListener("click", () => { dispatchGitHubModule("breck", "Breckenridge"); });
     document.getElementById("btnPrevParkCity").addEventListener("click", () => { loadParkCity(false); });
-    document.getElementById("btnSendParkCity").addEventListener("click", () => { loadParkCity(true); });
+    document.getElementById("btnSendParkCity").addEventListener("click", () => { dispatchGitHubModule("park_city", "Park City"); });
 
     function loadMCT(sendAfter = false) {
       currentLines = ["PORT OF NY: MCT", "NO SHIPS DOCKED", "  PIERS 88-92  "];
