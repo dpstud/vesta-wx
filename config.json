@@ -90,11 +90,11 @@
     },
     {
       "id": "1797788597767",
-      "module": "weather",
+      "module": "park_city",
       "start_time": "19:00",
       "end_time": "20:00",
       "enabled": true,
-      "name": "Weather & Rain"
+      "name": "Park City Snow & Lifts"
     }
   ]
 }
