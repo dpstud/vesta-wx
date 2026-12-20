@@ -452,15 +452,48 @@ def get_sports(team_code: str = "BUF", tz_name: str = "America/New_York") -> lis
         "SCHED PENDING",
     ]
 
-def get_breck() -> list[str]:
+def _parse_onthesnow_breck(html_text: str) -> tuple[tuple[int, int] | None, tuple[int, int] | None, int | None]:
     """
-    Fetches Breckenridge ski status (Open-Meteo snowfall + Vail Resorts / OnTheSnow / Liftie).
+    Parses OnTheSnow Breckenridge snow report HTML for lifts, runs, and 24h new snow.
+    Supports both current ('24 of 35 lifts open') and legacy ('Lifts Open 24 / 35') formats.
+    """
+    plain = re.sub(r"<[^>]+>", " ", html_text)
+    plain = re.sub(r"\s+", " ", html_lib.unescape(plain))
+
+    lifts = None
+    m_lifts = (
+        re.search(r"(\d+)\s+of\s+(\d+)\s+lifts\s+open", plain, re.IGNORECASE)
+        or re.search(r"Lifts\s+Open\s+(\d+)\s*/\s*(\d+)", plain, re.IGNORECASE)
+    )
+    if m_lifts:
+        lifts = (int(m_lifts.group(1)), int(m_lifts.group(2)))
+
+    runs = None
+    m_runs = (
+        re.search(r"(\d+)\s+of\s+(\d+)\s+runs\s+open", plain, re.IGNORECASE)
+        or re.search(r"Runs\s+Open\s+(\d+)\s*/\s*(\d+)", plain, re.IGNORECASE)
+    )
+    if m_runs:
+        runs = (int(m_runs.group(1)), int(m_runs.group(2)))
+
+    snow_24h = None
+    m_snow = re.search(r"(\d+)\s*[\"”]?\s*new\s+snow\s+in\s+24\s*hr", plain, re.IGNORECASE)
+    if m_snow:
+        snow_24h = max(0, int(m_snow.group(1)))
+
+    return lifts, runs, snow_24h
+
+def get_breck() -> list[str] | None:
+    """
+    Fetches Breckenridge ski status (OnTheSnow / Vail Resorts Terrain API / Liftie + Open-Meteo snow).
+    Returns None if all live lift & trail sources fail so scheduled runs preserve the current board.
     Layout:
       BRECK  +8" SNOW
       LIFTS: 24/35 OP
-      TRAILS: 142/187
+      TRAILS:  44/188
     """
     new_snow = 0
+    got_snow = False
     browser_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
@@ -469,10 +502,12 @@ def get_breck() -> list[str]:
     # 1. Live 24h Snowfall from Open-Meteo
     try:
         snow_url = "https://api.open-meteo.com/v1/forecast?latitude=39.48&longitude=-106.07&daily=snowfall_sum&timezone=America%2FDenver&precipitation_unit=inch"
-        snow_res = requests.get(snow_url, headers=browser_headers, timeout=8).json()
-        daily_sums = snow_res.get("daily", {}).get("snowfall_sum", [])
-        if daily_sums and daily_sums[0] is not None:
-            new_snow = max(0, round(float(daily_sums[0])))
+        snow_resp = requests.get(snow_url, headers=browser_headers, timeout=8)
+        if snow_resp.status_code == 200:
+            daily_sums = snow_resp.json().get("daily", {}).get("snowfall_sum", [])
+            if daily_sums and daily_sums[0] is not None:
+                new_snow = max(0, round(float(daily_sums[0])))
+                got_snow = True
     except Exception as e:
         print(f"Breck snow API error: {e}")
 
@@ -490,61 +525,95 @@ def get_breck() -> list[str]:
             "Referer": "https://www.breckenridge.com/",
             "Origin": "https://www.breckenridge.com",
         }
-        res = requests.post(terrain_url, data="SiteId=2", headers=vail_headers, timeout=8).json()
+        vail_resp = requests.post(terrain_url, data="SiteId=2", headers=vail_headers, timeout=8)
+        if vail_resp.status_code == 200:
+            res = vail_resp.json()
+            lifts = res.get("Lifts", [])
+            if lifts:
+                total_lifts = len(lifts)
+                open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
+                got_lifts = True
 
-        lifts = res.get("Lifts", [])
-        if lifts:
-            total_lifts = len(lifts)
-            open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
-            got_lifts = True
-
-        trails = res.get("Trails", [])
-        if trails:
-            total_trails = len(trails)
-            open_trails = sum(1 for t in trails if str(t.get("Status", "")).lower() == "open")
-            got_trails = True
+            trails = res.get("Trails", [])
+            if trails:
+                total_trails = len(trails)
+                open_trails = sum(1 for t in trails if str(t.get("Status", "")).lower() == "open")
+                got_trails = True
+        else:
+            print(f"Vail Resorts API HTTP {vail_resp.status_code}")
     except Exception as e:
         print(f"Vail Resorts API error: {e}")
 
-    # 3. Secondary: OnTheSnow (provides both Lifts Open and Runs Open)
-    if not got_trails or not got_lifts:
+    # 3. Secondary: OnTheSnow (supports current & legacy phrasing for Lifts, Runs, and 24h Snow)
+    if not got_trails or not got_lifts or not got_snow:
         try:
             ots_url = "https://www.onthesnow.com/colorado/breckenridge/skireport"
             ots_res = requests.get(ots_url, headers=browser_headers, timeout=10)
             if ots_res.status_code == 200:
-                plain = re.sub(r"<[^>]+>", " ", ots_res.text)
-                plain = re.sub(r"\s+", " ", html_lib.unescape(plain))
-
-                m_lifts = re.search(r"Lifts\s+Open\s+(\d+)\s*/\s*(\d+)", plain, re.IGNORECASE)
-                if m_lifts and not got_lifts:
-                    open_lifts = int(m_lifts.group(1))
-                    total_lifts = int(m_lifts.group(2))
+                ots_lifts, ots_runs, ots_snow = _parse_onthesnow_breck(ots_res.text)
+                if ots_lifts and not got_lifts:
+                    open_lifts, total_lifts = ots_lifts
                     got_lifts = True
-
-                m_runs = re.search(r"Runs\s+Open\s+(\d+)\s*/\s*(\d+)", plain, re.IGNORECASE)
-                if m_runs and not got_trails:
-                    open_trails = int(m_runs.group(1))
-                    total_trails = int(m_runs.group(2))
+                if ots_runs and not got_trails:
+                    open_trails, total_trails = ots_runs
                     got_trails = True
-                print(f"OnTheSnow Breck parsed: lifts={open_lifts}/{total_lifts}, runs={open_trails}/{total_trails}")
+                if ots_snow is not None and not got_snow:
+                    new_snow = ots_snow
+                    got_snow = True
+                print(f"OnTheSnow Breck parsed: lifts={ots_lifts}, runs={ots_runs}, snow_24h={ots_snow}")
+            else:
+                print(f"OnTheSnow HTTP {ots_res.status_code}")
         except Exception as e_ots:
             print(f"OnTheSnow fallback error: {e_ots}")
 
-    # 4. Tertiary: Liftie backup (lifts only)
+    # 4. Tertiary: Breckenridge.com embedded FR.TerrainStatusFeed JSON
+    if not got_trails or not got_lifts:
+        try:
+            br_url = "https://www.breckenridge.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx"
+            br_res = requests.get(br_url, headers=browser_headers, timeout=10)
+            if br_res.status_code == 200:
+                m_feed = re.search(r"FR\.TerrainStatusFeed\s*=\s*(\{.*?\});", br_res.text, re.DOTALL)
+                if m_feed:
+                    feed = json.loads(m_feed.group(1))
+                    lifts = feed.get("Lifts", [])
+                    if lifts and not got_lifts:
+                        total_lifts = len(lifts)
+                        open_lifts = sum(1 for l in lifts if str(l.get("Status", "")).lower() == "open")
+                        got_lifts = True
+                    trails = feed.get("GroomingAreas", [])
+                    if trails and not got_trails:
+                        all_trails = [t for area in trails for t in area.get("Trails", [])]
+                        if all_trails:
+                            total_trails = len(all_trails)
+                            open_trails = sum(1 for t in all_trails if t.get("IsOpen") is True or str(t.get("Status", "")).lower() == "open")
+                            got_trails = True
+                    print(f"Breckenridge.com feed parsed: lifts={open_lifts}/{total_lifts}, trails={open_trails}/{total_trails}")
+        except Exception as e_br:
+            print(f"Breckenridge.com feed fallback error: {e_br}")
+
+    # 5. Last-resort lifts backup: Liftie
     if not got_lifts:
         try:
-            liftie_res = requests.get("https://liftie.info/api/resort/breck", headers={"User-Agent": "VestaboardStudio/1.0"}, timeout=8).json()
-            stats = liftie_res.get("stats", {})
-            open_lifts = stats.get("open", 0)
-            closed_lifts = stats.get("closed", 0)
-            hold_lifts = stats.get("hold", 0)
-            lift_sum = open_lifts + closed_lifts + hold_lifts
-            if lift_sum > 0:
-                total_lifts = lift_sum
+            liftie_resp = requests.get("https://liftie.info/api/resort/breck", headers={"User-Agent": "VestaboardStudio/1.0"}, timeout=8)
+            if liftie_resp.status_code == 200:
+                stats = liftie_resp.json().get("stats", {})
+                ol = stats.get("open", 0)
+                cl = stats.get("closed", 0)
+                hl = stats.get("hold", 0)
+                lift_sum = ol + cl + hl
+                if lift_sum > 0:
+                    open_lifts = ol
+                    total_lifts = lift_sum
+                    got_lifts = True
         except Exception as e2:
             print(f"Liftie backup error: {e2}")
 
-    # 5. Format lines strictly 15 chars each
+    # If no live lift/trail source succeeded at all, return None instead of flashing bogus 0s
+    if not got_lifts and not got_trails:
+        print("All Breckenridge terrain sources failed.")
+        return None
+
+    # 6. Format lines strictly 15 chars each
     snow_str = f'+{new_snow}" SNOW' if new_snow > 0 else f'{new_snow}" SNOW'
     row1 = f"BRECK {snow_str:>9}".ljust(15)[:15]
     row2 = f"LIFTS: {open_lifts:>2}/{total_lifts:<2} OP".ljust(15)[:15]
@@ -843,6 +912,12 @@ def main():
         lines = get_sports(team, config.get("timezone", "America/New_York"))
     elif module_to_run == "breck":
         lines = get_breck()
+        if lines is None:
+            if args.test:
+                lines = ["BRECK   -- SNOW", "LIFTS: --/35 OP", "TRAILS: ---/188"]
+            else:
+                print("All Breckenridge sources failed. Skipping Vestaboard update to preserve current display.")
+                sys.exit(0)
     elif module_to_run == "mct":
         lines = get_mct()
     elif module_to_run == "air_quality":
