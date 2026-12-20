@@ -87,6 +87,14 @@
       "end_time": "19:00",
       "enabled": true,
       "name": "Breck Snow & Lifts"
+    },
+    {
+      "id": "1797788580368",
+      "module": "weather",
+      "start_time": "19:00",
+      "end_time": "20:00",
+      "enabled": true,
+      "name": "Weather & Rain"
     }
   ]
 }
