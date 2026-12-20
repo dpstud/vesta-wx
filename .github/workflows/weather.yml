@@ -21,6 +21,7 @@ on:
           - 'markets'
           - 'sports'
           - 'breck'
+          - 'park_city'
           - 'mct'
           - 'air_quality'
       team:
