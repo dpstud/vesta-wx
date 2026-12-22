@@ -1,5 +1,5 @@
 {
-  "paused": false,
+  "paused": true,
   "timezone": "America/New_York",
   "coordinates": {
     "latitude": 40.7128,
@@ -94,7 +94,7 @@
       "start_time": "09:00",
       "end_time": "19:00",
       "enabled": true,
-      "name": "Park City Snow & Lifts"
+      "name": "park_city"
     }
   ]
 }
